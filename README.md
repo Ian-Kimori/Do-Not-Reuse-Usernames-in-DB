@@ -135,3 +135,93 @@ DROP USER 'olduser'@'host';
 -- Force password change where hashes are duplicated
 ALTER USER 'username'@'host' PASSWORD EXPIRE;
 ```
+For each user you need to answer these three questions:
+
+---
+
+**Question 1 — Does the username identify exactly one owner?**
+
+```
+Is this user linked to one person, one application, or one system function?
+YES → continue to Question 2
+NO  → FAIL immediately
+```
+
+---
+
+**Question 2 — Does the host restriction make sense for what this account does?**
+
+| Host value | Account type | Status |
+|---|---|---|
+| `localhost` or specific IP | Any account type | ✅ PASS |
+| `%` (any host) | Application account needing multi-region access | ⚠️ Justify |
+| `%` (any host) | Human/admin account | ❌ FAIL — admin should never be `%` |
+| `%` (any host) | No clear justification | ❌ FAIL |
+
+---
+
+**Question 3 — Does the same username appear with BOTH `%` AND `localhost`?**
+
+This is your specific situation — two users have both `%` and `localhost` entries. Here is how to assess that:
+
+```sql
+-- See all host entries per username
+SELECT user, host FROM mysql.user
+WHERE user NOT IN ('mysql.infoschema','mysql.session','mysql.sys')
+ORDER BY user, host;
+```
+
+| Scenario | Status |
+|---|---|
+| `appuser@localhost` AND `appuser@%` exist | ❌ FAIL — same username reused across two host contexts |
+| `appuser@192.168.1.5` only | ✅ PASS — one user, one host |
+| `appuser@localhost` only | ✅ PASS — one user, one host |
+| `root@localhost` AND `root@%` | ❌ CRITICAL FAIL |
+
+---
+
+**Why both `%` and `localhost` is a fail for this control:**
+
+Having the same username with two different host entries means:
+- The account is reused across two different connection contexts
+- If compromised, the attacker can connect from anywhere (`%`) AND locally
+- It violates the one user = one purpose principle
+
+---
+
+**What a clean user list should look like:**
+
+| User | Host | Classification | Status |
+|---|---|---|---|
+| `root` | `localhost` | System account | ✅ |
+| `galera_sst` | `localhost` | Galera SST replication | ✅ |
+| `zabbix` | `192.168.1.10` | Monitoring application | ✅ |
+| `app_payments` | `10.0.1.5` | Payments application | ✅ |
+| `backup_user` | `localhost` | Backup process | ✅ |
+| `root` | `%` | System account | ❌ |
+| `app_user` | `localhost` | ??? | ❌ same name two hosts |
+| `app_user` | `%` | ??? | ❌ same name two hosts |
+
+---
+
+**For your two users with both `%` and `localhost` — run this:**
+
+```sql
+-- Get full details on the duplicate host users
+SELECT u.user, u.host, u.plugin,
+       d.db, d.Select_priv, d.Insert_priv,
+       d.Update_priv, d.Delete_priv
+FROM mysql.user u
+LEFT JOIN mysql.db d ON u.user = d.user AND u.host = d.host
+WHERE u.user IN (
+  SELECT user FROM mysql.user
+  WHERE user NOT IN ('mysql.infoschema','mysql.session','mysql.sys')
+  GROUP BY user HAVING COUNT(*) > 1
+)
+ORDER BY u.user, u.host;
+```
+
+This shows you exactly what each duplicate entry can access, so you can determine:
+- Are they doing the same job? → ❌ FAIL — consolidate into one account with correct host
+- Are they doing different jobs under the same name? → ❌ FAIL — rename one to reflect its distinct purpose
+- Is there a legitimate technical reason for both? → Document it, but still flag as ❌ FAIL for the audit
